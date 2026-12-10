@@ -43,7 +43,7 @@ on:
         default: false
     secrets:
       ARC_APP_PRIVATE_KEY:
-        description: Needed only with submodules; pass with `secrets: inherit`
+        description: "Needed only with submodules; pass it with secrets: inherit"
         required: false
 
 permissions:
