@@ -38,12 +38,12 @@ on:
         type: string
         default: linux/amd64
       submodules:
-        description: Check out submodules too (private ones in byvko-dev are read with the byvko-dev-arc app)
+        description: Check out submodules too, over SSH with SUBMODULE_SSH_KEY
         type: boolean
         default: false
     secrets:
-      ARC_APP_PRIVATE_KEY:
-        description: "Needed only with submodules; pass it with secrets: inherit"
+      SUBMODULE_SSH_KEY:
+        description: Read-only deploy key of the private submodule repo
         required: false
 
 permissions:
@@ -58,21 +58,24 @@ jobs:
       group: build-${{ github.repository }}-${{ inputs.image }}-${{ github.ref }}
       cancel-in-progress: true
     steps:
-      # The run's own token reads only this repo; private submodules need an org-wide read token.
-      - id: app-token
-        if: inputs.submodules
-        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
-        with:
-          app-id: 6142745
-          private-key: ${{ secrets.ARC_APP_PRIVATE_KEY }}
-          owner: ${{ github.repository_owner }}
-          permission-contents: read
-
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-          submodules: ${{ inputs.submodules && 'recursive' || 'false' }}
-          token: ${{ steps.app-token.outputs.token || github.token }}
+
+      # The run's token reads only this repo, so private submodules come over SSH with their
+      # repo's read-only deploy key. GitHub's host key is pinned from api.github.com/meta.
+      - if: inputs.submodules
+        env:
+          SSH_KEY: ${{ secrets.SUBMODULE_SSH_KEY }}
+        run: |
+          dir=$(mktemp -d)
+          trap 'rm -rf "$dir"' EXIT
+          printf '%s\n' "$SSH_KEY" > "$dir/key"
+          chmod 600 "$dir/key"
+          echo 'github.com ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl' > "$dir/known_hosts"
+          git -c url."git@github.com:".insteadOf=https://github.com/ \
+            -c core.sshCommand="ssh -i $dir/key -o IdentitiesOnly=yes -o UserKnownHostsFile=$dir/known_hosts" \
+            submodule update --init --recursive --depth 1
 
       # In-cluster runners have no Docker daemon; they build on the node's buildkitd ($BUILDKIT_HOST).
       - if: github.event.repository.private
