@@ -1,4 +1,7 @@
-# Reusable workflow: build one Dockerfile on the in-cluster BuildKit and push it to GHCR.
+# Reusable workflow: build one Dockerfile and push it to GHCR.
+# Private repos build on the in-cluster runners (runs-on: byvko-dev) against the node's
+# BuildKit; public repos build on GitHub-hosted runners, so untrusted code never reaches the
+# cluster, and cache layers in the GitHub Actions cache.
 # Call it once per image from an app repo:
 #
 #   jobs:
@@ -34,6 +37,14 @@ on:
       platforms:
         type: string
         default: linux/amd64
+      submodules:
+        description: Check out submodules too (private ones in byvko-dev are read with the byvko-dev-arc app)
+        type: boolean
+        default: false
+    secrets:
+      ARC_APP_PRIVATE_KEY:
+        description: Needed only with submodules; pass with `secrets: inherit`
+        required: false
 
 permissions:
   contents: read
@@ -41,21 +52,37 @@ permissions:
 
 jobs:
   build:
-    runs-on: byvko-dev
+    runs-on: ${{ github.event.repository.private && 'byvko-dev' || 'ubuntu-24.04' }}
     timeout-minutes: 60
     concurrency:
       group: build-${{ github.repository }}-${{ inputs.image }}-${{ github.ref }}
       cancel-in-progress: true
     steps:
+      # The run's own token reads only this repo; private submodules need an org-wide read token.
+      - id: app-token
+        if: inputs.submodules
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          app-id: 6142745
+          private-key: ${{ secrets.ARC_APP_PRIVATE_KEY }}
+          owner: ${{ github.repository_owner }}
+          permission-contents: read
+
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+          submodules: ${{ inputs.submodules && 'recursive' || 'false' }}
+          token: ${{ steps.app-token.outputs.token || github.token }}
 
-      # The runner has no Docker daemon; builds run on the shared buildkitd ($BUILDKIT_HOST).
-      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      # In-cluster runners have no Docker daemon; they build on the node's buildkitd ($BUILDKIT_HOST).
+      - if: github.event.repository.private
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
         with:
           driver: remote
           endpoint: ${{ env.BUILDKIT_HOST }}
+
+      - if: ${{ !github.event.repository.private }}
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
 
       - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         with:
@@ -73,7 +100,7 @@ jobs:
             type=ref,event=tag
             type=raw,value=latest,enable={{is_default_branch}}
 
-      # No registry cache: the shared buildkitd keeps layers locally between builds.
+      # The in-cluster buildkitd keeps layers locally; hosted runners use the GitHub Actions cache.
       - uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
           context: ${{ inputs.context }}
@@ -85,3 +112,5 @@ jobs:
           provenance: false
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
+          cache-from: ${{ !github.event.repository.private && format('type=gha,scope={0}', inputs.image) || '' }}
+          cache-to: ${{ !github.event.repository.private && format('type=gha,mode=max,scope={0}', inputs.image) || '' }}
